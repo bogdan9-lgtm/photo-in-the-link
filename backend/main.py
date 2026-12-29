@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """HTTP image hosting service."""
 
+import hashlib
 import io
 import json
 import logging
@@ -117,7 +118,7 @@ def remove_image(image_id: int) -> None:
     if record is None:
         raise LookupError("Зображення не знайдено")
     path = IMAGE_DIRECTORY / record["filename"]
-    if path.exists():
+    if record["delete_file"] and path.exists():
         path.unlink()
     logging.info("зображення %s видалено", record["filename"])
 
@@ -192,16 +193,32 @@ class ImageRequestHandler(BaseHTTPRequestHandler):
         try:
             filename, content = extract_upload(raw_request, self.headers.get("Content-Type", ""))
             extension = validate_image(filename, content)
-            name, destination = save_image(content, extension)
+            image_hash = hashlib.sha256(content).hexdigest()
+            name = ""
+            created = False
             try:
-                db.save_metadata(name, filename, len(content), extension.lstrip("."))
+                def save_new_file() -> str:
+                    name, _ = save_image(content, extension)
+                    return name
+
+                _, name, created = db.store_upload(
+                    image_hash,
+                    filename,
+                    len(content),
+                    extension.lstrip("."),
+                    save_new_file,
+                )
             except Exception as error:
-                destination.unlink(missing_ok=True)
+                if name:
+                    (IMAGE_DIRECTORY / name).unlink(missing_ok=True)
                 logging.error("не вдалося зберегти метадані %s: %s", filename, error)
                 send_text(self, 500, json.dumps({"error": "Помилка збереження метаданих"}, ensure_ascii=False))
                 return
             link = f"/images/{name}"
-            logging.info("зображення %s завантажено як %s", filename, name)
+            if created:
+                logging.info("зображення %s завантажено як %s", filename, name)
+            else:
+                logging.info("дублікат зображення %s використає %s", filename, name)
             send_text(
                 self,
                 201,

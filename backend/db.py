@@ -33,9 +33,17 @@ def initialize_database() -> None:
                     original_name TEXT NOT NULL,
                     size INTEGER NOT NULL,
                     upload_time TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                    file_type TEXT NOT NULL
+                    file_type TEXT NOT NULL,
+                    image_hash TEXT
                 )
                 """
+            )
+            cursor.execute("ALTER TABLE images ADD COLUMN IF NOT EXISTS image_hash TEXT")
+            cursor.execute(
+                "ALTER TABLE images DROP CONSTRAINT IF EXISTS images_filename_key"
+            )
+            cursor.execute(
+                "CREATE INDEX IF NOT EXISTS images_image_hash_idx ON images (image_hash)"
             )
 
 
@@ -54,18 +62,47 @@ def connection():
         pool.putconn(conn)
 
 
-def save_metadata(filename: str, original_name: str, size: int, file_type: str) -> int:
+def store_upload(
+    image_hash: str,
+    original_name: str,
+    size: int,
+    file_type: str,
+    save_file,
+) -> tuple[int, str, bool]:
     with connection() as conn:
         with conn.cursor() as cursor:
             cursor.execute(
+                "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+                (image_hash,),
+            )
+            cursor.execute(
                 """
-                INSERT INTO images (filename, original_name, size, file_type)
-                VALUES (%s, %s, %s, %s)
+                SELECT id, filename
+                FROM images
+                WHERE image_hash = %s
+                ORDER BY id
+                LIMIT 1
+                """,
+                (image_hash,),
+            )
+            existing = cursor.fetchone()
+            if existing:
+                filename = str(existing[1])
+                created = False
+            else:
+                filename = save_file()
+                created = True
+            cursor.execute(
+                """
+                INSERT INTO images (
+                    filename, original_name, size, file_type, image_hash
+                )
+                VALUES (%s, %s, %s, %s, %s)
                 RETURNING id
                 """,
-                (filename, original_name, size, file_type),
+                (filename, original_name, size, file_type, image_hash),
             )
-            return int(cursor.fetchone()[0])
+            return int(cursor.fetchone()[0]), filename, created
 
 
 def list_images(page: int, per_page: int = 10) -> tuple[list[dict], int]:
@@ -116,11 +153,19 @@ def get_image(image_id: int) -> dict | None:
 def delete_metadata(image_id: int) -> dict | None:
     with connection() as conn:
         with conn.cursor() as cursor:
-            cursor.execute(
-                "DELETE FROM images WHERE id = %s RETURNING id, filename",
-                (image_id,),
-            )
+            cursor.execute("SELECT filename FROM images WHERE id = %s", (image_id,))
             row = cursor.fetchone()
-    if row is None:
-        return None
-    return {"id": row[0], "filename": row[1]}
+            if row is None:
+                return None
+
+            filename = str(row[0])
+            cursor.execute("DELETE FROM images WHERE id = %s", (image_id,))
+            cursor.execute(
+                "SELECT 1 FROM images WHERE filename = %s LIMIT 1",
+                (filename,),
+            )
+            return {
+                "id": image_id,
+                "filename": filename,
+                "delete_file": cursor.fetchone() is None,
+            }
